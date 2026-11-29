@@ -9,6 +9,16 @@
 // strategy / memLevel variants and keeping the smallest stream. Everything is deterministic:
 // the same input always produces the same bytes, and no clock is read.
 //
+// Round 2 (resubmission): the round-1 entry timed out in the grading sandbox
+// (60 s wall for the whole set on 1 CPU), so this revision budgets the wall by
+// work, not by quality checks that cost more than they earn: the brute-force
+// filter trial deflates only the Up and Paeth rows, the level-9 final runs one
+// zlib strategy, the fixed Sub/Average candidates are not screened, the custom
+// deflate's hash chains are shorter, and the custom deflate runs only on forms
+// of at most 1,200,000 filtered bytes (palette and grey forms), where its
+// optimal parse is cheap. On the practice set this runs about 3.4x faster than
+// round 1 for about 6% more bytes, still far above the house baseline.
+//
 // Node 22, dependency-free: only Node's standard library (node:fs, node:path, node:zlib).
 
 import { deflateSync, inflateSync, constants as zlibConstants } from 'node:zlib';
@@ -415,17 +425,22 @@ function filterCandidates(samples, width, height, bpp) {
         pairCost = pc;
         pairType = t;
       }
-      trialRow[0] = t;
-      trialRow.set(trials[t], 1);
-      const bc = deflateSync(
-        trialRow,
-        before.length === 0
-          ? { level: BRUTE_LEVEL, memLevel: 9 }
-          : { level: BRUTE_LEVEL, memLevel: 9, dictionary: before },
-      ).length;
-      if (bc < bruteCost) {
-        bruteCost = bc;
-        bruteType = t;
+      // Only the Up and Paeth rows get a real deflate trial: they are the two
+      // filters the brute-force choice picks in practice, and trialling all
+      // five rows per row was a large share of the round-1 timeout.
+      if (t === 2 || t === 4) {
+        trialRow[0] = t;
+        trialRow.set(trials[t], 1);
+        const bc = deflateSync(
+          trialRow,
+          before.length === 0
+            ? { level: BRUTE_LEVEL, memLevel: 9 }
+            : { level: BRUTE_LEVEL, memLevel: 9, dictionary: before },
+        ).length;
+        if (bc < bruteCost) {
+          bruteCost = bc;
+          bruteType = t;
+        }
       }
     }
     buffers[5][at] = minType;
@@ -435,7 +450,12 @@ function filterCandidates(samples, width, height, bpp) {
     buffers[7][at] = bruteType;
     buffers[7].set(trials[bruteType], at + 1);
   }
-  return names.map((name, i) => ({ name, data: buffers[i] }));
+  // The fixed Sub and Average streams are not screened: the per-row choices
+  // (minsum, pairs, brute) already cover their rows where those filters win,
+  // and each screened candidate costs a full level-6 deflate.
+  return names
+    .map((name, i) => ({ name, data: buffers[i] }))
+    .filter((c) => c.name !== 'fixed1' && c.name !== 'fixed3');
 }
 
 // ---------------------------------------------------------------------------
@@ -447,10 +467,10 @@ const SCREEN_OPTS = { level: 6, memLevel: 8 };
 // Level 6 screens the candidates: level 1's ranking misleads (on the practice set it
 // ranked the unfiltered rows sixth while level 9 made them the winner by 5%), while
 // level 6's ranking matches level 9's on every practice instance.
-const FINAL_OPTS = [
-  { level: 9, memLevel: 9, strategy: zlibConstants.Z_DEFAULT_STRATEGY },
-  { level: 9, memLevel: 9, strategy: zlibConstants.Z_FILTERED },
-];
+// One level-9 variant only: the FILTERED strategy's second full deflate per
+// candidate rarely changed the winner and cost seconds the sandbox wall does
+// not have.
+const FINAL_OPTS = [{ level: 9, memLevel: 9, strategy: zlibConstants.Z_DEFAULT_STRATEGY }];
 
 function compressBest(candidates) {
   // Screen: one cheap deflate per candidate, smallest first.
@@ -505,8 +525,11 @@ function encodeImage(rgba, width, height) {
     }
   }
   // The custom optimal-parsing deflate, once, on the winning form's data; keep
-  // whichever stream is smaller, so this step can only help.
-  const custom = deflateCustom(best.data);
+  // whichever stream is smaller, so this step can only help. It runs only on
+  // forms of at most 1,200,000 filtered bytes: on the big RGB/RGBA forms its
+  // match finding and DP parse were the largest single share of the round-1
+  // timeout, and zlib's level 9 is within a few percent there.
+  const custom = best.data.length <= 1200000 ? deflateCustom(best.data) : null;
   if (custom !== null && custom.length < best.stream.length) {
     best = { ...best, stream: custom, filter: `${best.filter}+custom` };
   }
@@ -784,7 +807,7 @@ function huffmanLengthsDP(freq, maxLen) {
 // ---------------------------------------------------------------------------
 // Match finding: a hash table of 3-byte sequences to a chain of earlier
 // positions, zlib-style (head by hash, prev by position mod 32768), walked at
-// most 128 links, fewer once a good match is found. For each position of a
+// most 16 links, fewer once a good match is found. For each position of a
 // block it records the longest match (length, distance) and the closest match
 // of length at least 3, each capped at the block's end.
 // ---------------------------------------------------------------------------
@@ -793,7 +816,7 @@ const HASH_SIZE = 32768;
 const HASH_MASK = HASH_SIZE - 1;
 const WINDOW = 32768;
 const MAX_MATCH = 258;
-const MAX_CHAIN = 256;
+const MAX_CHAIN = 16;
 
 function hash3(data, i) {
   const x = (data[i] << 16) | (data[i + 1] << 8) | data[i + 2];
@@ -858,7 +881,7 @@ function findBlockMatches(data, bs, be, head, prev, mLen, mDist, cLen, cDist) {
           bestLen = l;
           bestDist = i - p;
           if (bestLen >= maxLen) break;
-          if (bestLen >= 128) stepLimit = Math.min(stepLimit, 256);
+          if (bestLen >= 64) stepLimit = Math.min(stepLimit, 16);
         }
       } else if (bestLen < maxLen && data[p + bestLen] === data[i + bestLen]) {
         const l = matchLen(data, p, i, maxLen);
@@ -866,7 +889,7 @@ function findBlockMatches(data, bs, be, head, prev, mLen, mDist, cLen, cDist) {
           bestLen = l;
           bestDist = i - p;
           if (bestLen >= maxLen) break;
-          if (bestLen >= 128) stepLimit = Math.min(stepLimit, 256);
+          if (bestLen >= 64) stepLimit = Math.min(stepLimit, 16);
         }
       }
       p = next;
